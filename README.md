@@ -69,6 +69,8 @@ Im Gesamt-Zeitraum erscheint die Sektion **🏠 Amortisation Wallbox** mit je ei
 
 Die GitHub Action `.github/workflows/goe-import.yml` läuft alle 15 Minuten und importiert abgeschlossene Ladungen automatisch.
 
+**Schutz vor Inaktivität:** `Repository Keepalive` prüft täglich um 06:23 UTC den letzten Commit auf `main`. Nach 50 Tagen ohne Commit aktualisiert der Workflow ausschließlich `.github/goe-import-keepalive.md`. Änderungen am Keepalive-Workflow erzeugen zusätzlich einen Probelauf mit einem Marker-Commit. Damit liegt die Repo-Aktivität vor GitHubs 60-Tage-Grenze. Der Workflow verwendet den vorhandenen `GITHUB_TOKEN`; zusätzliche Secrets sind nicht nötig. Manuelle Starts sind unter Actions möglich.
+
 **Benötigte GitHub Secrets:**
 
 | Secret | Beschreibung |

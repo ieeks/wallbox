@@ -1,0 +1,61 @@
+name: Repository Keepalive
+
+on:
+  schedule:
+    # Daily check; create a commit only after 50 days without a commit.
+    - cron: '23 6 * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/repository-keepalive.yml'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: repository-keepalive
+  cancel-in-progress: false
+
+jobs:
+  keepalive:
+    if: github.repository == 'ieeks/wallbox' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Commit maintenance marker when due
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        with:
+          script: |
+            const branch = context.payload.repository.default_branch;
+            const { data: latest } = await github.rest.repos.getCommit({ ...context.repo, ref: branch });
+            const lastCommitMs = Date.parse(latest.commit.committer.date);
+            if (!Number.isFinite(lastCommitMs)) throw new Error('Cannot determine the latest commit date.');
+            
+            const ageDays = (Date.now() - lastCommitMs) / 86400000;
+            core.info(`Latest default-branch commit: ${ageDays.toFixed(2)} days ago.`);
+            // A workflow update also checks the actual commit permission once.
+            if (context.eventName !== 'push' && ageDays < 50) {
+              await core.summary.addRaw('Repository is active; no keepalive commit needed.').write();
+              return;
+            }
+            
+            const path = '.github/goe-import-keepalive.md';
+            const { data: marker } = await github.rest.repos.getContent({ ...context.repo, path, ref: branch });
+            if (Array.isArray(marker) || marker.type !== 'file' || marker.encoding !== 'base64') {
+              throw new Error('Expected the keepalive marker to be a base64-encoded file.');
+            }
+            const previous = Buffer.from(marker.content, 'base64').toString('utf8');
+            const dateLine = /^Last keepalive commit date \(UTC\): .*$/m;
+            if (!dateLine.test(previous)) throw new Error('Keepalive marker has no date line.');
+            const next = previous.replace(dateLine, `Last keepalive commit date (UTC): ${new Date().toISOString()}`);
+            const { data: result } = await github.rest.repos.createOrUpdateFileContents({
+              ...context.repo,
+              branch,
+              path,
+              sha: marker.sha,
+              message: 'chore: keep scheduled go-e import active',
+              content: Buffer.from(next, 'utf8').toString('base64'),
+            });
+            core.info(`Keepalive commit: ${result.commit.sha}`);
+            await core.summary.addLink('Keepalive commit', result.commit.html_url).write();
