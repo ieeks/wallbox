@@ -118,3 +118,46 @@ export function chooseSessionEnergy(completed, wh) {
 
   return null;
 }
+
+const MAX_CLOCK_DRIFT_MS = 5 * 60 * 1000;
+const MAX_NEGATIVE_END_AGE_MS = 90 * 24 * 60 * 60 * 1000;
+
+// lccfc ist vorzeichenbehaftet und kann ein Ladeende vor dem letzten Boot
+// bezeichnen. Der Zeitabstand ist rbt - lccfc, auch nach einem Neustart.
+// tab (UTC-Zeit beim Boot) stabilisiert den Zeitpunkt gegen Poll-Latenz.
+export function resolveSessionEnd({ rbt, lccfc, tab, observedAt, hasMeterKey }) {
+  if (!Number.isSafeInteger(rbt) || rbt < 0 ||
+      !Number.isSafeInteger(lccfc) || lccfc === 0 || lccfc > rbt) return null;
+  const age = rbt - lccfc;
+  const observedMs = Date.parse(observedAt);
+  if (!Number.isSafeInteger(age) || !Number.isFinite(observedMs)) return null;
+
+  // Vor-Boot-Ende nur mit stabiler Zähleridentität und plausibler Historie.
+  // Ältere oder nicht identifizierbare Fälle bleiben der CSV-Reconciliation vorbehalten.
+  if (lccfc < 0 && (!hasMeterKey || age > MAX_NEGATIVE_END_AGE_MS)) return null;
+
+  let endMs = observedMs - age;
+  const bootMs = normalizeEto(tab);
+  if (bootMs !== null && bootMs > 0) {
+    const chargerNow = bootMs + rbt;
+    if (!Number.isSafeInteger(chargerNow) ||
+        Math.abs(chargerNow - observedMs) > MAX_CLOCK_DRIFT_MS) return null;
+    endMs = bootMs + lccfc;
+  }
+  if (!Number.isSafeInteger(endMs) || endMs <= 0 || endMs > observedMs) return null;
+  const end = new Date(endMs);
+  return Number.isFinite(end.getTime()) ? end : null;
+}
+
+// Delta eines übersprungenen Ladeendes nur für exakt denselben Zählerstand
+// wiederverwenden. Bei neuer Ladung nie ein altes Delta auf den neuen Key buchen.
+export function completionForRetry(previous, completed, serial, totalWh) {
+  if (completed) return completed;
+  if (previous?.serial !== serial || !meterSessionKey(serial, totalWh)) return null;
+  const pending = previous.pendingCompleted;
+  if (!pending || pending.endEto !== totalWh ||
+      !Number.isSafeInteger(pending.startEto) || pending.startEto < 0 ||
+      !Number.isSafeInteger(pending.energyWh) || pending.energyWh < 10 ||
+      pending.energyWh !== pending.endEto - pending.startEto) return null;
+  return pending;
+}

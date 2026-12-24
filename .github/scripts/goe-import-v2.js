@@ -6,8 +6,10 @@ import '../../src/charge-sync.js';
 import {
   advanceImportState,
   chooseSessionEnergy,
+  completionForRetry,
   meterSessionKey,
   normalizeEto,
+  resolveSessionEnd,
 } from '../../src/goe-import-state.js';
 
 const WIEN_TARIFFS = {
@@ -144,6 +146,7 @@ async function run() {
   const lch = status.lch ?? null;
   const rbt = status.rbt ?? null;
   const lccfc = status.lccfc ?? null;
+  const tab = status.tab ?? null;
   const powerW = typeof status.nrg?.[11] === 'number' ? status.nrg[11] : null;
   const totalWh = normalizeEto(status.eto);
   const meterKey = meterSessionKey(serial, totalWh);
@@ -155,7 +158,7 @@ async function run() {
     ? advanceImportState(previousState, { serial, car, totalWh, observedAt })
     : { state: previousState, completed: null, reset: false };
 
-  console.log(`car=${car} | wh=${wh} | eto=${JSON.stringify(status.eto)} | lch=${lch} | rbt=${rbt} | lccfc=${lccfc} | P=${powerW}W`);
+  console.log(`car=${car} | wh=${wh} | eto=${JSON.stringify(status.eto)} | lch=${lch} | rbt=${rbt} | lccfc=${lccfc} | tab=${tab} | P=${powerW}W`);
   if (transition.reset) console.log('::warning::eto ist gefallen – Importzustand wurde sicher neu initialisiert.');
 
   if (car === 2) {
@@ -171,7 +174,8 @@ async function run() {
   }
 
   const peak = await consumePeak();
-  const energy = chooseSessionEnergy(transition.completed, wh);
+  const completed = completionForRetry(previousState, transition.completed, serial, totalWh);
+  const energy = chooseSessionEnergy(completed, wh);
   if (!energy) {
     if (peak) await peakRef.delete();
     await persistStateOnly(transition.state);
@@ -187,15 +191,19 @@ async function run() {
     return;
   }
 
-  const now = new Date();
-  if (!Number.isFinite(rbt) || !Number.isFinite(lccfc) || lccfc <= 0 || lccfc > rbt) {
+  const sessionEnd = resolveSessionEnd({ rbt, lccfc, tab, observedAt, hasMeterKey: Boolean(meterKey) });
+  if (!sessionEnd) {
     if (peak) await peakRef.delete();
-    await persistStateOnly(transition.state);
-    console.log('Kein gültiges Ladeende (z.B. nach Neustart) – kein geratener Import.');
+    // Ein bereits ermitteltes eto-Delta beim nächsten Poll mit gleichem Key
+    // erneut verwenden, statt auf wh zurückzufallen oder die Menge zu verlieren.
+    const retryState = meterKey && completed && energy.source === 'eto-delta'
+      ? { ...transition.state, pendingCompleted: completed }
+      : transition.state;
+    await persistStateOnly(retryState);
+    console.log('::warning::Kein plausibles Ladeende – kein geratener Import; vorhandenes eto-Delta für denselben Zählerstand vorgemerkt.');
     return;
   }
-
-  const sessionEnd = new Date(now.getTime() - (rbt - lccfc));
+  if (lccfc < 0) console.log('Ladeende vor dem letzten Neustart plausibilisiert.');
   const viennaFormatter = new Intl.DateTimeFormat('sv-SE', {
     timeZone: 'Europe/Vienna', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit',
   });

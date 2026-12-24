@@ -4,7 +4,8 @@
   "type": "module",
   "description": "Dev-Abhängigkeiten für die Trip-Report-Module (src/). Die App selbst braucht keinen Build – index.html lädt script.js und src/ direkt.",
   "scripts": {
-    "test": "vitest run",
+    "test": "npm run test:goe-import && vitest run",
+    "test:goe-import": "node --test .github/scripts/tests/goe-import-regression.mjs",
     "test:watch": "vitest",
     "dump-pdf": "node tools/dump-pdf.mjs"
   },
