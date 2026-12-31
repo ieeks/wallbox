@@ -67,7 +67,7 @@ Im Gesamt-Zeitraum erscheint die Sektion **🏠 Amortisation Wallbox** mit je ei
 
 ## go-e Auto-Import
 
-Die GitHub Action `.github/workflows/goe-import.yml` läuft alle 15 Minuten und importiert abgeschlossene Ladungen automatisch.
+Die GitHub Action `.github/workflows/goe-import.yml` ist alle 15 Minuten geplant. GitHub kann Läufe verzögern oder auslassen. Auch Änderungen am Importcode auf main und manuelle Starts lösen einen Abruf aus.
 
 **Schutz vor Inaktivität:** `Repository Keepalive` prüft täglich um 06:23 UTC den letzten Commit auf `main`. Nach 50 Tagen ohne Commit aktualisiert der Workflow ausschließlich `.github/goe-import-keepalive.md`. Änderungen am Keepalive-Workflow erzeugen zusätzlich einen Probelauf mit einem Marker-Commit. Damit liegt die Repo-Aktivität vor GitHubs 60-Tage-Grenze. Der Workflow verwendet den vorhandenen `GITHUB_TOKEN`; zusätzliche Secrets sind nicht nötig. Manuelle Starts sind unter Actions möglich.
 
@@ -80,7 +80,9 @@ Die GitHub Action `.github/workflows/goe-import.yml` läuft alle 15 Minuten und 
 | `FIREBASE_SERVICE_ACCOUNT` | Service Account JSON (Firebase Console → Projekteinstellungen → Dienstkonten) |
 
 **Funktionsweise:**
-- `car === 1` (idle) + `wh > 10` + neuer `lch`-Wert → abgeschlossene Ladung erkannt
+- Bei `car === 4` sichert der Importer ein plausibles Ladeende samt Zählerstand, Energie, Dauer und Spitze im Importzustand. Beim Abstecken oder einem erkennbaren neuen Anschluss verbucht er die Ladung, auch wenn go-e die Werte inzwischen gelöscht hat.
+- Der Import bevorzugt die Differenz der Gesamtzählerstände einer beobachteten Ladung. Alternativ nutzt er `wh`. Ohne gültige Endzeit bleibt das Delta vorgemerkt. Bei Zählerwechsel liegt es für den CSV-Abgleich unter `haushalte/goe-import-state/unresolved`.
+- Wenn zwischen zwei Abrufen kein verlässliches Ladeende erfasst wurde und die API es nicht mehr liefert, ist ein CSV-Abgleich nötig.
 - Exakter Session-Zeitpunkt via `rbt` + `lccfc` (ms seit Boot) → SNAP-Erkennung zuverlässig
 - Aktive Ladezeit aus `cdi.value` (ms) → `dauer`-Feld im Format `H:MM:SS`
 - Duplikat-Schutz: Session-Kennung aus Seriennummer + Gesamtzählerstand; gelöschte Sessions bleiben über Löschmarker gesperrt

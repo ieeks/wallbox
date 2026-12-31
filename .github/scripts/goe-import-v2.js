@@ -135,75 +135,9 @@ async function persistStateOnly(nextState) {
   await importStateRef.set(nextState);
 }
 
-async function run() {
-  const serial = process.env.GOE_SERIAL;
-  const token = process.env.GOE_TOKEN;
-  const status = await fetchStatus(`https://${serial}.api.v3.go-e.io/api/status`, token);
-  if (!status) return;
-
-  const car = status.car;
-  const wh = status.wh ?? 0;
-  const lch = status.lch ?? null;
-  const rbt = status.rbt ?? null;
-  const lccfc = status.lccfc ?? null;
-  const tab = status.tab ?? null;
-  const powerW = typeof status.nrg?.[11] === 'number' ? status.nrg[11] : null;
-  const totalWh = normalizeEto(status.eto);
+function makeEntry(data, serial, { totalWh, end, energy, lch, maxKw, dauerMs }) {
   const meterKey = meterSessionKey(serial, totalWh);
-  const observedAt = new Date().toISOString();
-
-  const stateSnap = await importStateRef.get();
-  const previousState = stateSnap.exists ? stateSnap.data() : null;
-  const transition = totalWh !== null
-    ? advanceImportState(previousState, { serial, car, totalWh, observedAt })
-    : { state: previousState, completed: null, reset: false };
-
-  console.log(`car=${car} | wh=${wh} | eto=${JSON.stringify(status.eto)} | lch=${lch} | rbt=${rbt} | lccfc=${lccfc} | tab=${tab} | P=${powerW}W`);
-  if (transition.reset) console.log('::warning::eto ist gefallen – Importzustand wurde sicher neu initialisiert.');
-
-  if (car === 2) {
-    await trackPeak(powerW, wh, rbt);
-    await persistStateOnly(transition.state);
-    return;
-  }
-
-  if (car !== 1) {
-    await persistStateOnly(transition.state);
-    console.log(`car=${car} – Auto verbunden, lädt aber nicht (Importzustand fortgeschrieben).`);
-    return;
-  }
-
-  const peak = await consumePeak();
-  const completed = completionForRetry(previousState, transition.completed, serial, totalWh);
-  const energy = chooseSessionEnergy(completed, wh);
-  if (!energy) {
-    if (peak) await peakRef.delete();
-    await persistStateOnly(transition.state);
-    console.log('Keine importierbare Energiemenge – Session ignoriert.');
-    return;
-  }
-
-  // Mit gültigem Zähler-Key ist lch nur Diagnose/Legacy-Fallback und kein Gate mehr.
-  if (!meterKey && !lch) {
-    if (peak) await peakRef.delete();
-    await persistStateOnly(transition.state);
-    console.log('Weder stabiler eto-Key noch lch vorhanden – Session nicht sicher identifizierbar.');
-    return;
-  }
-
-  const sessionEnd = resolveSessionEnd({ rbt, lccfc, tab, observedAt, hasMeterKey: Boolean(meterKey) });
-  if (!sessionEnd) {
-    if (peak) await peakRef.delete();
-    // Ein bereits ermitteltes eto-Delta beim nächsten Poll mit gleichem Key
-    // erneut verwenden, statt auf wh zurückzufallen oder die Menge zu verlieren.
-    const retryState = meterKey && completed && energy.source === 'eto-delta'
-      ? { ...transition.state, pendingCompleted: completed }
-      : transition.state;
-    await persistStateOnly(retryState);
-    console.log('::warning::Kein plausibles Ladeende – kein geratener Import; vorhandenes eto-Delta für denselben Zählerstand vorgemerkt.');
-    return;
-  }
-  if (lccfc < 0) console.log('Ladeende vor dem letzten Neustart plausibilisiert.');
+  const sessionEnd = new Date(end);
   const viennaFormatter = new Intl.DateTimeFormat('sv-SE', {
     timeZone: 'Europe/Vienna', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit',
   });
@@ -211,14 +145,11 @@ async function run() {
   const kwh = roundKwh(energy.energyWh);
   console.log(`sessionEnd=${sessionEnd.toISOString()} | date=${date} | time=${time} | energy=${kwh} kWh (${energy.source})`);
 
-  const docSnap = await docRef.get();
-  const data = docSnap.exists ? docSnap.data() : {};
   const fsSettings = data.settings || {};
   const energyPrice = fsSettings.defaultEnergy || DEFAULT_ENERGY_PRICE;
   const gab_pct = fsSettings.gebrauchsabgabe || WIEN_TARIFFS.gebrauchsabgabe_pct;
   const ust_pct = fsSettings.ust || WIEN_TARIFFS.ust_pct;
 
-  const dauerMs = status.cdi?.value || 0;
   const snap = isSnap(date, time, dauerMs);
   const { total, bruttoPerKwh } = calcTotal(kwh, energyPrice, snap, gab_pct, ust_pct);
   const dauerSec = Math.floor(dauerMs / 1000);
@@ -226,10 +157,9 @@ async function run() {
   const m = Math.floor((dauerSec % 3600) / 60);
   const s = dauerSec % 60;
   const dauer = dauerMs > 0 ? `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}` : null;
-  const maxKw = peak && typeof peak.maxW === 'number' && peak.maxW > 0 ? Math.round(peak.maxW / 10) / 100 : null;
 
   if (!meterKey) console.log('::warning::eto fehlt oder ist ungültig – eingeschränkter Legacy-Abgleich über lch und Zeitpunkt.');
-  const entry = {
+  return {
     id: meterKey ? `goe-${serial}-${totalWh}` : Date.now().toString(36) + Math.random().toString(36).slice(2, 7),
     sessionKey: meterKey,
     sessionDate: date,
@@ -251,30 +181,184 @@ async function run() {
     dauerGesamt: null,
     created: new Date().toISOString(),
   };
+}
 
-  const imported = await db.runTransaction(async tx => {
+// Commit the charge and the corresponding checkpoint together. If another
+// importer won the race, never roll the meter or the pending snapshot back.
+async function saveSession(serial, session, stateSnap, state, recovery = false) {
+  const result = await db.runTransaction(async tx => {
+    const latest = await tx.get(importStateRef);
+    if (latest.exists !== stateSnap.exists ||
+        (latest.exists && !latest.updateTime.isEqual(stateSnap.updateTime))) {
+      throw new Error('Importzustand wurde parallel geändert. Nächsten Poll abwarten.');
+    }
     const doc = await tx.get(docRef);
     const deleted = await tx.get(deletedRef);
-    const tracker = await tx.get(peakRef);
     const current = doc.exists ? doc.data() : {};
     const markers = deleted.exists ? deleted.data().entries || [] : [];
+    const entry = makeEntry(current, serial, session);
+    // A prior manual or rounded CSV entry may have no meter identity.
+    if (recovery && [...(current.charges || []), ...markers].some(c =>
+        !c.sessionKey && (c.sessionDate || c.date) === entry.date &&
+        ((c.sessionTime || c.time) === entry.time || Math.abs(c.kwh - entry.kwh) < 1))) {
+      console.log('::warning::Möglicher manueller Eintrag oder Löschmarker – Nachtrag zur Prüfung zurückgestellt.');
+      return null;
+    }
     const next = ChargeSync.importSession(current, markers, entry);
 
     if (next.changed) {
       tx.set(docRef, { charges: next.charges }, { merge: true });
       tx.set(deletedRef, { entries: next.deleted });
     }
-    if (transition.state) tx.set(importStateRef, transition.state);
-    if (tracker.exists) tx.delete(peakRef);
-    return next.imported;
+    if (state) tx.set(importStateRef, state);
+    tx.delete(peakRef);
+    return { imported: next.imported, entry };
   });
-
-  console.log(imported
-    ? `✅ Gespeichert: ${date} ${time} | ${kwh} kWh (${energy.source}) | ${total} € | SNAP=${snap}`
+  if (!result) return false;
+  const { date, time, kwh, total, energySource, snap } = result.entry;
+  console.log(result.imported
+    ? `✅ Gespeichert: ${date} ${time} | ${kwh} kWh (${energySource}) | ${total} € | SNAP=${snap}`
     : `Session bereits vorhanden oder bewusst gelöscht – übersprungen (${date} ${time}).`);
+  return true;
 }
 
-run().catch(err => {
+// One-time repair from runs 2944, 2942 and 2948. Require the exact pending
+// delta, device and checkpoint. Never infer an end time from the poll time.
+async function recoverDecember(serial, snap) {
+  const state = snap.exists ? snap.data() : null;
+  if (state?.lastEto !== 1940268 || state.lastCar !== 1 ||
+      !/^2026-12-31T/.test(state.updatedAt)) return;
+  const pending = completionForRetry(state, null, serial, 1940268);
+  if (pending?.startEto !== 1859784) return;
+  const { pendingCompleted, ...rest } = state;
+  return saveSession(serial, {
+    totalWh: pending.endEto, energy: chooseSessionEnergy(pending, 0),
+    end: '2026-12-30T21:45:49.641Z', lch: 12878198, maxKw: 10.38, dauerMs: 0,
+  }, snap, rest, true);
+}
+
+async function run() {
+  const serial = process.env.GOE_SERIAL;
+  const token = process.env.GOE_TOKEN;
+  let stateSnap = await importStateRef.get();
+  if (await recoverDecember(serial, stateSnap)) stateSnap = await importStateRef.get();
+  const status = await fetchStatus(`https://${serial}.api.v3.go-e.io/api/status`, token);
+  if (!status) return;
+
+  const car = status.car;
+  const wh = status.wh ?? 0;
+  const lch = status.lch ?? null;
+  const rbt = status.rbt ?? null;
+  const lccfc = status.lccfc ?? null;
+  const tab = status.tab ?? null;
+  const powerW = typeof status.nrg?.[11] === 'number' ? status.nrg[11] : null;
+  const totalWh = normalizeEto(status.eto);
+  const meterKey = meterSessionKey(serial, totalWh);
+  const observedAt = new Date().toISOString();
+
+  if (!Number.isInteger(car) || ![1, 2, 3, 4].includes(car)) return;
+  let previousState = stateSnap.exists ? stateSnap.data() : null;
+  const cached = previousState?.serial === serial ? previousState.finished : null;
+  if (cached && totalWh === null) {
+    console.log('::warning::Zähler fehlt – gespeichertes Ladeende bleibt erhalten.');
+    return;
+  }
+  const sessionEnd = resolveSessionEnd({ rbt, lccfc, tab, observedAt, hasMeterKey: Boolean(meterKey) });
+  const newPlug = cached && Number.isSafeInteger(lch) && lch > 0 &&
+    Number.isSafeInteger(rbt) && rbt >= lch &&
+    (normalizeEto(tab) || (Date.parse(observedAt) - rbt)) + lch > Date.parse(cached.end) + 300000;
+  // A pause can resume on the same connection. Only split at a confirmed
+  // new connection or when the car has actually been disconnected.
+  if (cached && totalWh >= cached.totalWh &&
+      (newPlug || (car === 1 && totalWh === cached.totalWh))) {
+    const idle = advanceImportState(previousState, {
+      serial, car: 1, totalWh: cached.totalWh, observedAt,
+    }).state;
+    await saveSession(serial, cached, stateSnap, idle);
+    if (car === 1 && totalWh === cached.totalWh) return;
+    stateSnap = await importStateRef.get();
+    previousState = stateSnap.data();
+  }
+  const transition = totalWh !== null
+    ? advanceImportState(previousState, { serial, car, totalWh, observedAt })
+    : { state: previousState, completed: null, reset: false };
+
+  const pending = previousState?.pendingCompleted;
+  if (pending && previousState.serial === serial && totalWh !== null) {
+    if (pending.endEto === totalWh && !transition.completed) {
+      transition.state.pendingCompleted = pending;
+    } else if (pending.endEto !== totalWh) {
+      await importStateRef.collection('unresolved').doc(String(pending.endEto))
+        .set({ serial, ...pending, observedAt: previousState.updatedAt });
+      console.log('::warning::Altes Delta ohne Ladeende für CSV-Abgleich gesichert.');
+    }
+  }
+  if (previousState?.finished && previousState.serial === serial &&
+      previousState.finished.totalWh === totalWh) {
+    transition.state.finished = previousState.finished;
+  }
+
+  console.log(`car=${car} | wh=${wh} | eto=${JSON.stringify(status.eto)} | lch=${lch} | rbt=${rbt} | lccfc=${lccfc} | tab=${tab} | P=${powerW}W`);
+  if (transition.reset) console.log('::warning::eto ist gefallen – Importzustand wurde sicher neu initialisiert.');
+
+  if (car === 2) {
+    await trackPeak(powerW, wh, rbt);
+    await persistStateOnly(transition.state);
+    return;
+  }
+
+  const peak = car === 3 ? null : await consumePeak();
+  const maxKw = peak?.maxW > 0 ? Math.round(peak.maxW / 10) / 100 : null;
+  const dauerMs = status.cdi?.value || 0;
+  if (car === 4 && meterKey && sessionEnd && !transition.reset) {
+    const idle = advanceImportState(transition.state, { serial, car: 1, totalWh, observedAt });
+    const delta = idle.completed || completionForRetry(previousState, null, serial, totalWh);
+    const energy = chooseSessionEnergy(delta, wh);
+    if (energy && !transition.state.finished) {
+      transition.state.finished = { totalWh, end: sessionEnd.toISOString(), energy, lch, maxKw, dauerMs };
+      console.log('Ladeende und Energie bis zum Abstecken gesichert.');
+    }
+  }
+  if (car !== 1) {
+    await persistStateOnly(transition.state);
+    console.log(`car=${car} – Auto verbunden, lädt aber nicht (Importzustand fortgeschrieben).`);
+    return;
+  }
+
+  const completed = completionForRetry(previousState, transition.completed, serial, totalWh);
+  const energy = chooseSessionEnergy(completed, wh);
+  if (!energy) {
+    if (peak) await peakRef.delete();
+    await persistStateOnly(transition.state);
+    console.log('Keine importierbare Energiemenge – Session ignoriert.');
+    return;
+  }
+
+  // Mit gültigem Zähler-Key ist lch nur Diagnose/Legacy-Fallback und kein Gate mehr.
+  if (!meterKey && !lch) {
+    if (peak) await peakRef.delete();
+    await persistStateOnly(transition.state);
+    console.log('Weder stabiler eto-Key noch lch vorhanden – Session nicht sicher identifizierbar.');
+    return;
+  }
+
+  if (!sessionEnd) {
+    // Ein bereits ermitteltes eto-Delta beim nächsten Poll mit gleichem Key
+    // erneut verwenden, statt auf wh zurückzufallen oder die Menge zu verlieren.
+    const retryState = meterKey && completed && energy.source === 'eto-delta'
+      ? { ...transition.state, pendingCompleted: completed }
+      : transition.state;
+    await persistStateOnly(retryState);
+    console.log('::warning::Kein plausibles Ladeende – kein geratener Import; vorhandenes eto-Delta für denselben Zählerstand vorgemerkt.');
+    return;
+  }
+  if (lccfc < 0) console.log('Ladeende vor dem letzten Neustart plausibilisiert.');
+  if (transition.state && totalWh !== null) delete transition.state.pendingCompleted;
+  await saveSession(serial, { totalWh, energy, end: sessionEnd.toISOString(), lch, maxKw, dauerMs },
+    stateSnap, transition.state);
+}
+
+await run().catch(err => {
   console.error('Fehler:', err);
   process.exit(1);
 });
