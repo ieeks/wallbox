@@ -185,7 +185,7 @@ function makeEntry(data, serial, { totalWh, end, energy, lch, maxKw, dauerMs }) 
 
 // Commit the charge and the corresponding checkpoint together. If another
 // importer won the race, never roll the meter or the pending snapshot back.
-async function saveSession(serial, session, stateSnap, state, recovery = false) {
+async function saveSession(serial, session, stateSnap, state) {
   const result = await db.runTransaction(async tx => {
     const latest = await tx.get(importStateRef);
     if (latest.exists !== stateSnap.exists ||
@@ -197,13 +197,6 @@ async function saveSession(serial, session, stateSnap, state, recovery = false) 
     const current = doc.exists ? doc.data() : {};
     const markers = deleted.exists ? deleted.data().entries || [] : [];
     const entry = makeEntry(current, serial, session);
-    // A prior manual or rounded CSV entry may have no meter identity.
-    if (recovery && [...(current.charges || []), ...markers].some(c =>
-        !c.sessionKey && (c.sessionDate || c.date) === entry.date &&
-        ((c.sessionTime || c.time) === entry.time || Math.abs(c.kwh - entry.kwh) < 1))) {
-      console.log('::warning::Möglicher manueller Eintrag oder Löschmarker – Nachtrag zur Prüfung zurückgestellt.');
-      return null;
-    }
     const next = ChargeSync.importSession(current, markers, entry);
 
     if (next.changed) {
@@ -214,34 +207,15 @@ async function saveSession(serial, session, stateSnap, state, recovery = false) 
     tx.delete(peakRef);
     return { imported: next.imported, entry };
   });
-  if (!result) return false;
   const { date, time, kwh, total, energySource, snap } = result.entry;
   console.log(result.imported
     ? `✅ Gespeichert: ${date} ${time} | ${kwh} kWh (${energySource}) | ${total} € | SNAP=${snap}`
     : `Session bereits vorhanden oder bewusst gelöscht – übersprungen (${date} ${time}).`);
-  return true;
-}
-
-// One-time repair from runs 2944, 2942 and 2948. Require the exact pending
-// delta, device and checkpoint. Never infer an end time from the poll time.
-async function recoverDecember(serial, snap) {
-  const state = snap.exists ? snap.data() : null;
-  if (state?.lastEto !== 1940268 || state.lastCar !== 1 ||
-      !/^2026-12-31T/.test(state.updatedAt)) return;
-  const pending = completionForRetry(state, null, serial, 1940268);
-  if (pending?.startEto !== 1859784) return;
-  const { pendingCompleted, ...rest } = state;
-  return saveSession(serial, {
-    totalWh: pending.endEto, energy: chooseSessionEnergy(pending, 0),
-    end: '2026-12-30T21:45:49.641Z', lch: 12878198, maxKw: 10.38, dauerMs: 0,
-  }, snap, rest, true);
 }
 
 async function run() {
   const serial = process.env.GOE_SERIAL;
   const token = process.env.GOE_TOKEN;
-  let stateSnap = await importStateRef.get();
-  if (await recoverDecember(serial, stateSnap)) stateSnap = await importStateRef.get();
   const status = await fetchStatus(`https://${serial}.api.v3.go-e.io/api/status`, token);
   if (!status) return;
 
@@ -257,6 +231,7 @@ async function run() {
   const observedAt = new Date().toISOString();
 
   if (!Number.isInteger(car) || ![1, 2, 3, 4].includes(car)) return;
+  let stateSnap = await importStateRef.get();
   let previousState = stateSnap.exists ? stateSnap.data() : null;
   const cached = previousState?.serial === serial ? previousState.finished : null;
   if (cached && totalWh === null) {
@@ -264,9 +239,10 @@ async function run() {
     return;
   }
   const sessionEnd = resolveSessionEnd({ rbt, lccfc, tab, observedAt, hasMeterKey: Boolean(meterKey) });
-  const newPlug = cached && Number.isSafeInteger(lch) && lch > 0 &&
-    Number.isSafeInteger(rbt) && rbt >= lch &&
-    (normalizeEto(tab) || (Date.parse(observedAt) - rbt)) + lch > Date.parse(cached.end) + 300000;
+  const plugTime = Number.isSafeInteger(lch) && lch > 0
+    ? resolveSessionEnd({ rbt, lccfc: lch, tab, observedAt, hasMeterKey: Boolean(meterKey) })
+    : null;
+  const newPlug = cached && plugTime && plugTime.getTime() > Date.parse(cached.end) + 300000;
   // A pause can resume on the same connection. Only split at a confirmed
   // new connection or when the car has actually been disconnected.
   if (cached && totalWh >= cached.totalWh &&
